@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Museum Interactive Wall</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        canvas { display: block; }
+
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            z-index: 10;
+        }
+
+        #camera-settings {
+            background: rgba(0,0,0,0.7);
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid rgba(255,255,255,0.3);
+            margin-bottom: 10px;
+        }
+
+        select {
+            padding: 8px;
+            font-size: 1rem;
+            border-radius: 4px;
+            margin-top: 5px;
+            width: 100%;
+        }
+
+        #score-display {
+            font-size: 1.5rem;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+            margin-top: 10px;
+        }
+
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            width: 100%;
+            text-align: center;
+            color: white;
+            font-size: 1.5rem;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+            background: rgba(0,0,0,0.4);
+            padding: 15px 0;
+            pointer-events: none;
+        }
+
+        #video-container {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 200px;
+            height: 150px;
+            border: 2px solid white;
+            border-radius: 8px;
+            overflow: hidden;
+            transform: scaleX(-1); /* Mirror view */
+            opacity: 0.5; /* Kept semi-transparent for museum operators */
+        }
+
+        video { width: 100%; height: 100%; object-fit: cover; }
+    </style>
+</head>
+<body>
+
+    <div id="ui">
+        <div id="camera-settings">
+            <label for="camera-select">🎥 Register & Select Camera:</label>
+            <select id="camera-select">
+                <option value="">Loading cameras...</option>
+            </select>
+        </div>
+        <div id="score-display">Pops: <span id="score">0</span></div>
+    </div>
+
+    <div id="instructions">Wave your arms to interact with the wall! ✨</div>
+
+    <div id="video-container">
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <canvas id="motion-canvas" style="display:none;"></canvas>
+
+    <!-- Load Three.js from CDN -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // --- Configuration ---
+        const BUBBLE_COUNT = 30; // Increased for a large wall
+        const MOTION_THRESHOLD = 40;
+        const GRID_SIZE = 64; // Higher resolution for big screens
+
+        // --- Setup Three.js ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const light = new THREE.DirectionalLight(0xffffff, 1);
+        light.position.set(1, 1, 2);
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0x404040, 2));
+
+        camera.position.z = 8; // Pulled back for wider FOV
+
+        let score = 0;
+        const bubbles = [];
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // --- Bubble Class ---
+        class Bubble {
+            constructor() {
+                const geometry = new THREE.SphereGeometry(Math.random() * 0.4 + 0.3, 32, 32);
+                const color = new THREE.Color(`hsl(${Math.random() * 360}, 80%, 50%)`);
+                const material = new THREE.MeshPhongMaterial({
+                    color: color, transparent: true, opacity: 0.8, shininess: 100
+                });
+
+                this.mesh = new THREE.Mesh(geometry, material);
+                this.reset();
+                scene.add(this.mesh);
+            }
+
+            reset() {
+                this.mesh.position.x = (Math.random() - 0.5) * 20;
+                this.mesh.position.y = -8;
+                this.mesh.position.z = (Math.random() - 0.5) * 4;
+                this.speed = Math.random() * 0.03 + 0.02;
+            }
+
+            update() {
+                this.mesh.position.y += this.speed;
+                if (this.mesh.position.y > 8) this.reset();
+            }
+
+            pop() {
+                playPopSound(this.mesh.position.x);
+                score++;
+                document.getElementById('score').innerText = score;
+                this.mesh.scale.set(1.5, 1.5, 1.5);
+                setTimeout(() => {
+                    this.mesh.scale.set(1, 1, 1);
+                    this.reset();
+                }, 100);
+            }
+        }
+
+        function playPopSound(xPos) {
+            if (audioCtx.state === 'suspended') return;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(440 + (xPos * 30), audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.1);
+        }
+
+        // --- Camera & Motion Detection ---
+        const video = document.getElementById('webcam');
+        const cameraSelect = document.getElementById('camera-select');
+        const motionCanvas = document.getElementById('motion-canvas');
+        const mCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+        let prevFrame = null;
+        let currentStream = null;
+
+        // Ask for permission and register all available cameras
+        async function getCameras() {
+            try {
+                // Request initial permission to expose device labels
+                await navigator.mediaDevices.getUserMedia({ video: true });
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const videoDevices = devices.filter(device => device.kind === 'videoinput');
+                
+                cameraSelect.innerHTML = '';
+                videoDevices.forEach((device, index) => {
+                    const option = document.createElement('option');
+                    option.value = device.deviceId;
+                    option.text = device.label || `Camera ${index + 1}`;
+                    cameraSelect.appendChild(option);
+                });
+
+                if (videoDevices.length > 0) {
+                    startStream(videoDevices[0].deviceId);
+                }
+            } catch (err) {
+                cameraSelect.innerHTML = '<option>Permission Denied/Error</option>';
+                console.error("Camera registration failed:", err);
+            }
+        }
+
+        async function startStream(deviceId) {
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+            }
+
+            const constraints = {
+                video: deviceId ? { deviceId: { exact: deviceId }, width: 1280, height: 720 } : true
+            };
+
+            try {
+                currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = currentStream;
+                motionCanvas.width = GRID_SIZE;
+                motionCanvas.height = GRID_SIZE;
+            } catch (err) {
+                console.error("Error starting camera stream:", err);
+            }
+        }
+
+        cameraSelect.addEventListener('change', (e) => {
+            startStream(e.target.value);
+        });
+
+        function checkMotion() {
+            if (video.readyState !== video.HAVE_ENOUGH_DATA) return;
+
+            mCtx.drawImage(video, 0, 0, GRID_SIZE, GRID_SIZE);
+            const currentFrame = mCtx.getImageData(0, 0, GRID_SIZE, GRID_SIZE).data;
+
+            if (prevFrame) {
+                for (let i = 0; i < currentFrame.length; i += 4) {
+                    const rDiff = Math.abs(currentFrame[i] - prevFrame[i]);
+                    const gDiff = Math.abs(currentFrame[i+1] - prevFrame[i+1]);
+                    const bDiff = Math.abs(currentFrame[i+2] - prevFrame[i+2]);
+
+                    if (rDiff + gDiff + bDiff > MOTION_THRESHOLD) {
+                        const pixelIdx = i / 4;
+                        const x = (pixelIdx % GRID_SIZE);
+                        const y = Math.floor(pixelIdx / GRID_SIZE);
+
+                        const normX = (1 - (x / GRID_SIZE)) * 2 - 1;
+                        const normY = -( (y / GRID_SIZE) * 2 - 1 );
+
+                        testCollision(normX * 12, normY * 8); // Scaled for wider field
+                    }
+                }
+            }
+            prevFrame = currentFrame;
+        }
+
+        function testCollision(worldX, worldY) {
+            bubbles.forEach(bubble => {
+                const dist = Math.sqrt(
+                    Math.pow(bubble.mesh.position.x - worldX, 2) + 
+                    Math.pow(bubble.mesh.position.y - worldY, 2)
+                );
+                if (dist < 1.0) bubble.pop(); // Increased hit radius
+            });
+        }
+
+        // --- Initialize ---
+        for (let i = 0; i < BUBBLE_COUNT; i++) bubbles.push(new Bubble());
+        getCameras();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            checkMotion();
+            bubbles.forEach(b => b.update());
+            renderer.render(scene, camera);
+        }
+
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        window.addEventListener('mousedown', () => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        });
+    </script>
+</body>
+</html>
